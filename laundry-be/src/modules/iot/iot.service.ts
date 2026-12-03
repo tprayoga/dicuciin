@@ -1,13 +1,17 @@
-import { Injectable, NotFoundException, ConflictException, BadRequestException } from '@nestjs/common';
+import { Injectable, NotFoundException, ConflictException, BadRequestException, BadGatewayException, Optional } from '@nestjs/common';
 import { BookingStatus, DeviceType } from '@prisma/client';
 import { PrismaService } from '../../common/prisma/prisma.service';
 import { CreateIotDeviceDto, UpdateIotDeviceDto } from './dto/iot.dto';
 import { MACHINE_TYPES } from '../bookings/booking-lifecycle';
+import { AllianceApiError, AllianceClient } from './alliance/alliance-client';
 import { activeBookingStatusByDevice, effectiveMachineStatus } from '../bookings/machine-availability';
 
 @Injectable()
 export class IotService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Optional() private readonly alliance?: AllianceClient,
+  ) {}
 
   async createDevice(createIotDeviceDto: CreateIotDeviceDto) {
     const outlet = await this.prisma.outlet.findUnique({
@@ -20,7 +24,7 @@ export class IotService {
     });
     if (existing) throw new ConflictException('Device code already exists');
     await this.assertServiceFitsMachine(createIotDeviceDto.deviceType, createIotDeviceDto.serviceId);
-    await this.assertAllianceLink(null, {
+    await this.assertAllianceLink(null, createIotDeviceDto.deviceType, {
       controlMode: createIotDeviceDto.controlMode ?? 'IOT',
       externalMachineId: createIotDeviceDto.externalMachineId ?? null,
       externalLocationId: createIotDeviceDto.externalLocationId ?? null,
@@ -36,7 +40,7 @@ export class IotService {
     const device = await this.prisma.iotDevice.findUnique({ where: { id } });
     if (!device) throw new NotFoundException('Device not found');
     await this.assertServiceFitsMachine(device.deviceType, updateIotDeviceDto.serviceId);
-    await this.assertAllianceLink(id, {
+    await this.assertAllianceLink(id, device.deviceType, {
       controlMode: updateIotDeviceDto.controlMode ?? device.controlMode,
       externalMachineId:
         updateIotDeviceDto.externalMachineId !== undefined ? updateIotDeviceDto.externalMachineId : device.externalMachineId,
@@ -57,6 +61,7 @@ export class IotService {
    */
   private async assertAllianceLink(
     selfId: string | null,
+    deviceType: DeviceType,
     next: { controlMode: string; externalMachineId: string | null; externalLocationId: string | null },
   ) {
     if (next.controlMode === 'ALLIANCE' && (!next.externalMachineId || !next.externalLocationId)) {
@@ -69,6 +74,42 @@ export class IotService {
     });
     if (taken) {
       throw new ConflictException(`Mesin Alliance ini sudah ditautkan ke "${taken.name}"`);
+    }
+    if (next.controlMode === 'ALLIANCE' && next.externalLocationId) {
+      await this.assertAllianceMachineExists(selfId, deviceType, next.externalLocationId, next.externalMachineId);
+    }
+  }
+
+  /**
+   * Tautan baru/berubah diverifikasi ke Alliance: mesin ada di lokasi tersebut dan
+   * tipenya cocok (washer ↔ mesin cuci, dryer ↔ pengering). Tautan yang tidak
+   * berubah tidak dicek ulang (edit nama tetap bisa saat Alliance gangguan).
+   */
+  private async assertAllianceMachineExists(selfId: string | null, deviceType: DeviceType, loc: string, mac: string) {
+    if (!this.alliance?.enabled) return;
+    if (selfId) {
+      const cur = await this.prisma.iotDevice.findUnique({ where: { id: selfId }, select: { externalMachineId: true, externalLocationId: true } });
+      if (cur?.externalMachineId === mac && cur?.externalLocationId === loc) return;
+    }
+    let machine;
+    try {
+      machine = await this.alliance.getMachine(loc, mac);
+    } catch (err) {
+      if (err instanceof AllianceApiError && (err.status === 404 || err.status === 400)) {
+        throw new BadRequestException('Mesin Alliance tidak ditemukan di lokasi tersebut');
+      }
+      throw new BadGatewayException('Server Alliance tidak bisa dihubungi untuk memverifikasi mesin. Coba lagi sebentar lagi.');
+    }
+    const t = machine.machineType;
+    if (t) {
+      const ok =
+        deviceType === DeviceType.DRYER_MACHINE ? !!(t.isDryer || t.isCombo) :
+        deviceType === DeviceType.WASHING_MACHINE ? !!(t.isWasher || t.isCombo) : false;
+      if (!ok) {
+        throw new BadRequestException(
+          `Tipe mesin Alliance (${t.name ?? (t.isDryer ? 'pengering' : 'mesin cuci')}) tidak cocok dengan tipe mesin yang dipilih`,
+        );
+      }
     }
   }
 

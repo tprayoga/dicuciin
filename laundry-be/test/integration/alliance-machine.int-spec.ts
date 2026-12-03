@@ -55,11 +55,15 @@ describe("Mesin Speed Queen via Alliance — PostgreSQL nyata", () => {
   let sent = 0;
   const fakeClient = {
     enabled: true,
-    getMachine: jest.fn(async (_loc: string, id: string) => ({
-      id,
-      name: "Machine Node - 250",
-      status: { statusId: ald.machineStatus, remainingVend: ald.remainingVend },
-    })),
+    getMachine: jest.fn(async (_loc: string, id: string): Promise<any> => {
+      if (id === "mac_missing") throw new AllianceApiError(404, "Machine not found");
+      return {
+        id,
+        name: "Machine Node - 250",
+        ...(id === "mac_washer_only" ? { machineType: { name: "Washer Extractor 30 lbs.", isWasher: true, isDryer: false } } : {}),
+        status: { statusId: ald.machineStatus, remainingVend: ald.remainingVend },
+      };
+    }),
     listMachines: jest.fn(async () => [
       { id: "mac_test1", name: "Machine Node - 250", status: { statusId: ald.machineStatus, remainingVend: ald.remainingVend } },
     ]),
@@ -336,6 +340,57 @@ describe("Mesin Speed Queen via Alliance — PostgreSQL nyata", () => {
     await expect(
       alliance.handleRealtime("machine.status:location:loc_test", { status: "IN_USE", machine: { id: "mac_unknown" } }),
     ).resolves.toBeUndefined();
+  });
+
+  it("mesin error saat siklus berjalan → siklus terputus: FAILED, booking EXPIRED, rekonsiliasi MACHINE_FAULT; reset mesin tidak menyelesaikan order", async () => {
+    const sq = await speedQueen();
+    const c = await createCustomer(prisma, { balance: 50000 });
+    const o = await paidOrder(c, sq.id);
+    await bookings.verifyByDeviceCode(c.user.id, sq.deviceCode);
+    ald.machineStatus = "IN_USE";
+    await alliance.pollOnce();
+    expect((await cmdOf(o.id)).status).toBe("RUNNING");
+
+    ald.machineStatus = "UNAVAILABLE";
+    await alliance.pollOnce();
+    expect((await cmdOf(o.id)).status).toBe("FAILED");
+    expect((await bookingOf(o.id)).status).toBe(BookingStatus.EXPIRED);
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: o.id } })).status).toBe(OrderStatus.PAID);
+    const rec = await prisma.paymentReconciliation.findFirstOrThrow({ where: { orderId: o.id } });
+    expect(rec.reason).toBe("MACHINE_FAULT");
+    expect(rec.status).toBe("OPEN");
+    // Poll berulang (masih error) → tetap satu rekonsiliasi.
+    await alliance.pollOnce();
+    expect(await prisma.paymentReconciliation.count({ where: { orderId: o.id } })).toBe(1);
+
+    ald.machineStatus = "AVAILABLE";
+    await alliance.pollOnce();
+    expect((await prisma.order.findUniqueOrThrow({ where: { id: o.id } })).status).toBe(OrderStatus.PAID);
+    expect(await statusInList(sq.id)).toBe("AVAILABLE");
+  });
+
+  it("realtime machine.error saat siklus berjalan juga memutus siklus", async () => {
+    const sq = await speedQueen();
+    const c = await createCustomer(prisma, { balance: 50000 });
+    const o = await paidOrder(c, sq.id);
+    await bookings.verifyByDeviceCode(c.user.id, sq.deviceCode);
+    await alliance.handleRealtime("machine.status:location:loc_test", { status: "IN_USE", machine: { id: "mac_test1" } });
+    await alliance.handleRealtime("machine.error:location:loc_test", { name: "ERROR_DOOR_LOCK", code: 21, machine: { id: "mac_test1" } });
+    expect((await cmdOf(o.id)).status).toBe("FAILED");
+    expect(await prisma.paymentReconciliation.count({ where: { orderId: o.id, reason: "MACHINE_FAULT" } })).toBe(1);
+  });
+
+  it("admin: tautan diverifikasi ke Alliance (mesin harus ada & tipe cocok)", async () => {
+    const base = { outletId: outlet.id, name: "SQ", controlMode: "ALLIANCE", externalLocationId: "loc_test" } as any;
+    await expect(
+      iotAdmin.createDevice({ ...base, deviceType: "WASHING_MACHINE", deviceCode: "SQ-M1", externalMachineId: "mac_missing" }),
+    ).rejects.toThrow("tidak ditemukan");
+    await expect(
+      iotAdmin.createDevice({ ...base, deviceType: "DRYER_MACHINE", deviceCode: "SQ-M2", externalMachineId: "mac_washer_only" }),
+    ).rejects.toThrow("tidak cocok");
+    await expect(
+      iotAdmin.createDevice({ ...base, deviceType: "WASHING_MACHINE", deviceCode: "SQ-M3", externalMachineId: "mac_washer_only" }),
+    ).resolves.toBeTruthy();
   });
 
   it("admin: mode Alliance wajib bertaut, satu mesin Alliance tidak boleh ditautkan dua kali", async () => {

@@ -72,6 +72,7 @@ enum ReconciliationReason {
   PAID_NOT_USED // booking dibayar tidak pernah dipakai (kedaluwarsa)
   CUSTOMER_REQUEST // permintaan refund dari customer
   TOPUP_LATE_SETTLEMENT // top-up lunas (terverifikasi provider) setelah kedaluwarsa/dibatalkan — saldo dikreditkan, ditinjau admin
+  MACHINE_FAULT // mesin melapor error saat siklus pelanggan berjalan — cucian terputus, keputusan admin
 }
 
 enum ReconciliationStatus {

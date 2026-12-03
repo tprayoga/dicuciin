@@ -1,8 +1,9 @@
 import { BadGatewayException, Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
-import { Prisma } from "@prisma/client";
+import { BookingStatus, OrderStatus, Prisma, ReconciliationReason } from "@prisma/client";
 import WebSocket = require("ws");
 import { PrismaService } from "../../../common/prisma/prisma.service";
 import type { DeviceEventHandler } from "../iot-mqtt.service";
+import { recordReconciliationInTx } from "../../payments/reconciliation-record";
 import {
   AllianceApiError,
   AllianceClient,
@@ -23,6 +24,9 @@ export const ALLIANCE_MODE = "ALLIANCE";
 
 /** Status perintah START yang masih "hidup" (sama dengan ACTIVE_STATUSES + TIMEOUT untuk event terlambat). */
 const TRACKED_COMMAND_STATUSES = ["PUBLISHED", "ACKED", "RUNNING", "TIMEOUT"];
+
+/** Status mesin yang berarti siklus pelanggan terputus (mesin error). */
+const FAULT_STATUSES = ["UNAVAILABLE"];
 
 /** Jejak Alliance di IotCommand.payload.alliance (payload tidak ditimpa event). */
 interface AlliancePayload {
@@ -250,6 +254,7 @@ export class IotAllianceService implements OnModuleInit, OnModuleDestroy {
         select: { id: true, deviceCode: true, externalMachineId: true, externalLocationId: true },
       });
       const locations = [...new Set(devices.map((d) => d.externalLocationId!))];
+      this.ensureRealtime(locations);
       for (const loc of locations) {
         try {
           const [machines, gateways] = await Promise.all([this.client.listMachines(loc), this.client.listGateways(loc)]);
@@ -319,10 +324,87 @@ export class IotAllianceService implements OnModuleInit, OnModuleDestroy {
     await this.applyDeviceStatus(device.id, deviceStatusFor(statusId, gatewayOnline));
     if (!gatewayOnline) return;
     const active = await this.latestTrackedCommand(device.id);
+    if (active?.status === "RUNNING" && FAULT_STATUSES.includes(statusId.toUpperCase())) {
+      await this.interruptCycle(active.id, device, statusId, extra);
+      return;
+    }
     const event = lifecycleEventFor(statusId, active?.status);
     if (event && active) {
       await this.emit(device.deviceCode, event, active.id, { machineStatus: statusId, ...extra });
     }
+  }
+
+  /**
+   * Mesin error saat siklus pelanggan berjalan: cucian terputus. Jangan biarkan
+   * order otomatis "selesai" ketika teknisi mereset mesin (AVAILABLE) — perintah
+   * dicap FAILED, booking diakhiri (EXPIRED, mesin tidak terkunci), dan dibuat
+   * rekonsiliasi MACHINE_FAULT untuk keputusan admin (jadwal ulang / refund).
+   * Idempoten: hanya perintah yang masih RUNNING yang diproses (sekali).
+   */
+  async interruptCycle(
+    commandId: string,
+    device: { id: string; deviceCode: string },
+    statusId: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const now = new Date();
+    const result = await this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.iotCommand.updateMany({
+        where: { id: commandId, status: "RUNNING" },
+        data: {
+          status: "FAILED",
+          executedAt: now,
+          response: {
+            source: "alliance",
+            error: "Mesin error saat siklus berjalan — cucian pelanggan terputus",
+            machineStatus: statusId,
+            ...extra,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      if (claimed.count !== 1) return null;
+      const command = await tx.iotCommand.findUniqueOrThrow({ where: { id: commandId } });
+      await tx.iotEvent.create({
+        data: {
+          deviceId: device.id,
+          eventType: "CYCLE_INTERRUPTED",
+          payload: { source: "alliance", machineStatus: statusId, commandId, orderId: command.orderId } as Prisma.InputJsonValue,
+        },
+      });
+      if (!command.orderId) return { commandId, orderId: null };
+      await tx.$queryRaw`SELECT id FROM orders WHERE id = ${command.orderId} FOR UPDATE`;
+      await tx.machineBooking.updateMany({
+        where: { orderId: command.orderId, status: { in: [BookingStatus.RESERVED, BookingStatus.IN_USE] } },
+        data: { status: BookingStatus.EXPIRED, endedAt: now },
+      });
+      const order = await tx.order.findUnique({ where: { id: command.orderId } });
+      const payment = order?.paidPaymentId
+        ? await tx.payment.findUnique({ where: { id: order.paidPaymentId } })
+        : null;
+      if (order && payment && order.status === OrderStatus.PAID) {
+        await recordReconciliationInTx(tx, {
+          payment,
+          order,
+          reason: ReconciliationReason.MACHINE_FAULT,
+          note: `Mesin ${device.deviceCode} melapor error (${statusId}) saat siklus berjalan — cucian pelanggan terputus. Periksa mesin, lalu jadwalkan ulang atau refund.`,
+        });
+      }
+      await tx.auditLog.create({
+        data: {
+          action: "OPS_MACHINE_FAULT",
+          entity: "IotCommand",
+          entityId: commandId,
+          changes: { orderId: command.orderId, deviceId: device.id, machineStatus: statusId } as Prisma.InputJsonValue,
+        },
+      });
+      return { commandId, orderId: command.orderId };
+    });
+    if (result) {
+      this.logger.warn(
+        `Mesin ${device.deviceCode} error saat siklus order ${result.orderId ?? "-"} — dibuat rekonsiliasi MACHINE_FAULT`,
+      );
+    }
+    return result;
   }
 
   private latestTrackedCommand(deviceId: string) {
@@ -413,6 +495,34 @@ export class IotAllianceService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Mesin/lokasi Alliance baru ditautkan setelah server menyala → sambungkan
+   * (ulang) websocket sekarang, jangan menunggu jadwal cek ulang 5 menit.
+   * Hanya di instance yang menjalankan sinkronisasi.
+   */
+  private ensureRealtime(locations: string[]) {
+    if (!this.syncEnabled || this.stopped || process.env.ALD_REALTIME_ENABLED === "false") return;
+    if (!locations.length) return;
+    const missing = locations.some((l) => !this.wsChannels.has(`machine.status:location:${l}`));
+    const state = this.ws?.readyState;
+    if (state === WebSocket.CONNECTING) return;
+    if (!missing && state === WebSocket.OPEN) return;
+    if (!missing && this.wsReconnectTimer && this.wsAttempts > 0) return; // backoff gangguan jaringan berjalan
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = undefined;
+    }
+    const old = this.ws;
+    this.ws = undefined;
+    if (old) {
+      old.removeAllListeners();
+      old.on("error", () => undefined);
+      old.close();
+    }
+    this.logger.log(`Realtime Alliance: menyambung untuk ${locations.length} lokasi.`);
+    void this.connectRealtime();
+  }
+
   private scheduleReconnect(delayMs?: number) {
     if (this.stopped || this.wsReconnectTimer) return;
     this.wsAttempts++;
@@ -453,6 +563,8 @@ export class IotAllianceService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.iotEvent.create({
         data: { deviceId: device.id, eventType: "ERROR", payload: { source: "alliance", ...data } as Prisma.InputJsonValue },
       });
+      // Error mesin = UNAVAILABLE (tidak menunggu kabar status terpisah).
+      await this.applyMachineStatus(device, "UNAVAILABLE", true, { error: data.name, code: data.code, via: "realtime" });
     }
   }
 

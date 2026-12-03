@@ -123,7 +123,12 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       bottomNavigationBar: _MainBottomBar(
         tab: _tab,
-        onTap: (tab) => setState(() => _tab = tab),
+        onTap: (tab) {
+          setState(() => _tab = tab);
+          // Tab Order hidup terus di IndexedStack → muat ulang status terbaru
+          // (bayar / mesin berjalan / selesai) setiap kali dibuka.
+          if (tab == _MainTab.order) _refreshOrders();
+        },
         onScan: _openScan,
       ),
     );
@@ -150,10 +155,24 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  void _openScan() {
-    Navigator.of(
+  Future<void> _openScan() async {
+    await Navigator.of(
       context,
     ).push(MaterialPageRoute(builder: (_) => const _ScanQrPage()));
+    // Setelah scan, status booking/order berubah (mesin dinyalakan).
+    if (mounted) _refreshOrders();
+  }
+
+  void _refreshOrders() {
+    final auth = context.read<AuthController>();
+    final user = auth.user;
+    final token = auth.accessToken;
+    if (user == null || token == null) return;
+    unawaited(
+      context
+          .read<CustomerController>()
+          .refreshOrdersAndBookings(user: user, accessToken: token),
+    );
   }
 }
 
