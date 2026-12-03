@@ -7,7 +7,7 @@
  * Status efektif: IN_USE > RESERVED (booking aktif) > OFFLINE > MAINTENANCE > IN_USE (fisik) > AVAILABLE.
  */
 import { BookingStatus, Prisma } from "@prisma/client";
-import { MACHINE_TYPES, physicalDeviceStatus } from "./booking-lifecycle";
+import { MACHINE_TYPES, bookingConfig, physicalDeviceStatus } from "./booking-lifecycle";
 
 export type MachineStatus =
   | "AVAILABLE"
@@ -18,13 +18,29 @@ export type MachineStatus =
 
 type Db = Pick<Prisma.TransactionClient, "machineBooking" | "iotDevice">;
 
-/** Peta deviceId → status booking aktif (IN_USE diprioritaskan atas RESERVED). */
+/**
+ * Peta deviceId → status booking aktif (IN_USE diprioritaskan atas RESERVED).
+ *
+ * Booking TERJADWAL baru membuat mesin tampil "Dipesan" bila jadwalnya sudah
+ * dekat — yaitu bila pemakaian "sekarang" di mesin itu akan bentrok dengan
+ * jadwal tersebut (mulai jadwal < sekarang + durasi layanan mesin). Sebelum itu
+ * mesin tetap "Tersedia" (aturannya sama dengan pemeriksaan bentrok saat order).
+ */
 export async function activeBookingStatusByDevice(
   db: Db,
   deviceIds: string[],
+  now: Date = new Date(),
 ): Promise<Map<string, BookingStatus>> {
   const map = new Map<string, BookingStatus>();
   if (deviceIds.length === 0) return map;
+  const { slotMinutes } = bookingConfig();
+  const devices = await db.iotDevice.findMany({
+    where: { id: { in: deviceIds } },
+    select: { id: true, service: { select: { estimateMinutes: true } } },
+  });
+  const useNowMinutes = new Map(
+    devices.map((d) => [d.id, d.service?.estimateMinutes || slotMinutes]),
+  );
   const active = await db.machineBooking.findMany({
     where: {
       deviceId: { in: deviceIds },
@@ -32,14 +48,18 @@ export async function activeBookingStatusByDevice(
         { status: BookingStatus.IN_USE },
         {
           status: { in: [BookingStatus.RESERVED, BookingStatus.HOLD] },
-          expiresAt: { gt: new Date() },
+          expiresAt: { gt: now },
         },
       ],
     },
-    select: { deviceId: true, status: true },
+    select: { deviceId: true, status: true, scheduledAt: true },
   });
   for (const b of active) {
     if (map.get(b.deviceId) === BookingStatus.IN_USE) continue;
+    if (b.status !== BookingStatus.IN_USE && b.scheduledAt) {
+      const horizon = now.getTime() + (useNowMinutes.get(b.deviceId) ?? slotMinutes) * 60_000;
+      if (b.scheduledAt.getTime() >= horizon) continue; // jadwal masih jauh → belum "Dipesan"
+    }
     // HOLD (menunggu bayar) ditampilkan sebagai RESERVED ke pelanggan lain.
     map.set(
       b.deviceId,

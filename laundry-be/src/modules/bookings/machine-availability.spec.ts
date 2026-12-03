@@ -1,5 +1,5 @@
 import { BookingStatus } from '@prisma/client';
-import { effectiveMachineStatus, machineStatsByOutlet, occupancyOf } from './machine-availability';
+import { activeBookingStatusByDevice, effectiveMachineStatus, machineStatsByOutlet, occupancyOf } from './machine-availability';
 import { IotService } from '../iot/iot.service';
 import { OutletsService } from '../outlets/outlets.service';
 import { CustomersService } from '../customers/customers.service';
@@ -129,5 +129,35 @@ describe('Kelola Member: pencarian & segmen di server', () => {
     const res = await svc.findAll(1, 20, { segment: 'new' });
     expect(res.meta.total).toBe(3);
     expect(res.meta.summary).toEqual({ totalMembers: 40, newThisMonth: 5, active30d: 12, totalBalance: 125000 });
+  });
+});
+
+describe('activeBookingStatusByDevice — booking terjadwal', () => {
+  const now = new Date('2026-12-03T05:00:00Z');
+  const at = (min: number) => new Date(now.getTime() + min * 60_000);
+  const db = (bookings: any[], estimate: number | null = 30) => ({
+    iotDevice: { findMany: jest.fn(async () => [{ id: 'm1', service: estimate == null ? null : { estimateMinutes: estimate } }]) },
+    machineBooking: { findMany: jest.fn(async () => bookings) },
+  }) as any;
+
+  it('jadwal 3 jam lagi → mesin belum "Dipesan" (tetap Tersedia)', async () => {
+    const m = await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'RESERVED', scheduledAt: at(180) }]), ['m1'], now);
+    expect(m.get('m1')).toBeUndefined();
+  });
+  it('jadwal lebih dekat dari durasi layanan (30 mnt) → "Dipesan"', async () => {
+    const m = await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'RESERVED', scheduledAt: at(20) }]), ['m1'], now);
+    expect(m.get('m1')).toBe(BookingStatus.RESERVED);
+  });
+  it('tepat di batas durasi layanan → belum "Dipesan" (pakai sekarang tidak bentrok)', async () => {
+    const m = await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'RESERVED', scheduledAt: at(30) }]), ['m1'], now);
+    expect(m.get('m1')).toBeUndefined();
+  });
+  it('mesin tanpa layanan memakai slot default 60 mnt', async () => {
+    const m = await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'RESERVED', scheduledAt: at(45) }], null), ['m1'], now);
+    expect(m.get('m1')).toBe(BookingStatus.RESERVED);
+  });
+  it('booking "pakai sekarang" (tanpa jadwal) & HOLD tetap "Dipesan"; IN_USE tetap dipakai', async () => {
+    expect((await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'HOLD', scheduledAt: null }]), ['m1'], now)).get('m1')).toBe(BookingStatus.RESERVED);
+    expect((await activeBookingStatusByDevice(db([{ deviceId: 'm1', status: 'IN_USE', scheduledAt: at(-10) }, { deviceId: 'm1', status: 'RESERVED', scheduledAt: at(10) }]), ['m1'], now)).get('m1')).toBe(BookingStatus.IN_USE);
   });
 });
