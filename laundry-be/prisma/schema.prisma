@@ -675,28 +675,33 @@ model KioskSession {
 }
 
 model IotDevice {
-  id              String     @id @default(uuid())
-  outletId        String
-  kioskId         String?
-  deviceCode      String     @unique
-  deviceType      DeviceType
-  name            String
-  manufacturer    String?
-  model           String?
-  firmwareVersion String?
-  status          String     @default("OFFLINE")
+  id                 String     @id @default(uuid())
+  outletId           String
+  kioskId            String?
+  deviceCode         String     @unique
+  deviceType         DeviceType
+  name               String
+  manufacturer       String?
+  model              String?
+  firmwareVersion    String?
+  status             String     @default("OFFLINE")
   /// IOT = dikendalikan perangkat (status dari heartbeat/event MQTT, START via MQTT).
   /// MANUAL = belum terintegrasi IoT: kondisi diatur admin (ONLINE/MAINTENANCE),
   /// scan QR langsung menandai booking dipakai, selesai sesuai estimasi durasi.
-  controlMode     String     @default("IOT")
-  lastHeartbeatAt DateTime?
-  metadata        Json?
+  /// ALLIANCE = mesin Speed Queen via Alliance Laundry Digital API (START lewat
+  /// REST, status/siklus dari websocket + polling) — lihat iot-alliance.service.
+  controlMode        String     @default("IOT")
+  /// ALLIANCE: id mesin & lokasi di Alliance (mac_xxx / loc_xxx).
+  externalMachineId  String?    @unique
+  externalLocationId String?
+  lastHeartbeatAt    DateTime?
+  metadata           Json?
   /// Batch 6 (S3): kapasitas mesin (kg) — sumber kebenaran untuk aplikasi.
-  capacityKg      Float?
+  capacityKg         Float?
   /// Batch 6 (S3): layanan yang dijalankan mesin ini (harga & durasi per outlet).
-  serviceId       String?
-  createdAt       DateTime   @default(now())
-  updatedAt       DateTime   @updatedAt
+  serviceId          String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
 
   outlet   Outlet           @relation(fields: [outletId], references: [id], onDelete: Cascade)
   kiosk    Kiosk?           @relation(fields: [kioskId], references: [id], onDelete: SetNull)

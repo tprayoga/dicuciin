@@ -250,6 +250,12 @@ export class BookingsService {
       device.id,
       cfg.maxStartAttempts,
     );
+    const alliance = device.controlMode === "ALLIANCE";
+    if (alliance && command.status === "FAILED") {
+      // Mesin Speed Queen menolak/tidak terjangkau → tampilkan alasan; scan ulang = coba lagi.
+      const reason = (command.response as { error?: string } | null)?.error;
+      throw new BadRequestException(reason ?? "Mesin gagal dinyalakan. Coba scan lagi atau hubungi petugas outlet.");
+    }
     return {
       verified: true,
       status: target.booking.status,
@@ -260,7 +266,9 @@ export class BookingsService {
       activation: { commandId: command.id, status: command.status, manual: isManualDevice(device) },
       message: isManualDevice(device)
         ? `Pembayaran terverifikasi. Silakan nyalakan ${device.name} sekarang — waktu pemakaian sudah berjalan.`
-        : "Pembayaran terverifikasi. Mesin sedang dinyalakan…",
+        : alliance
+          ? `Pembayaran terverifikasi. Pilih program lalu tekan tombol START di ${device.name}.`
+          : "Pembayaran terverifikasi. Mesin sedang dinyalakan…",
     };
   }
 

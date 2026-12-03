@@ -211,8 +211,11 @@ export interface MachineStats {
 
 export interface IotDevice {
   id: string
-  /** IOT = status dari perangkat; MANUAL = kondisi diatur admin (tanpa IoT). */
-  controlMode?: 'IOT' | 'MANUAL'
+  /** IOT = status dari perangkat; MANUAL = kondisi diatur admin (tanpa IoT); ALLIANCE = Speed Queen via Alliance. */
+  controlMode?: 'IOT' | 'MANUAL' | 'ALLIANCE'
+  /** ALLIANCE: id mesin & lokasi di Alliance Laundry Digital. */
+  externalMachineId?: string | null
+  externalLocationId?: string | null
   outletId: string
   kioskId: string | null
   deviceCode: string
@@ -274,4 +277,26 @@ export interface FinanceSummaryResponse {
   estimatedProfit: number
   totalPaidOrders: number
   dailySeries: FinanceSummaryPoint[]
+}
+
+/** Mesin di akun Alliance Laundry Digital (GET /iot/alliance/machines). */
+export interface AllianceRemoteMachine {
+  id: string
+  name: string
+  machineNumber?: string
+  model?: string
+  type: 'WASHER' | 'DRYER' | 'OTHER'
+  typeName?: string
+  status: string
+  lastReportedAt: string | null
+  linkedDevice: { id: string; name: string; deviceCode: string; outlet?: { name: string } } | null
+}
+
+export interface AllianceRemoteLocation {
+  id: string
+  name: string
+  address?: string
+  gatewayOnline: boolean
+  gateways: { name: string; status: string; lastUpdate?: string }[]
+  machines: AllianceRemoteMachine[]
 }

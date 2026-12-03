@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useApi } from '~/composables/useApi'
-import type { PaginatedResponse, IotDevice, Outlet, Service } from '~/types'
+import type { PaginatedResponse, IotDevice, Outlet, Service, AllianceRemoteLocation } from '~/types'
 
 const api = useApi()
 const toast = useToast()
@@ -24,14 +24,79 @@ const form = reactive({
   serviceId: '' as string,
   // Mode MANUAL: mesin belum terhubung IoT — kondisi dipilih admin, scan QR di
   // aplikasi langsung menandai mesin dipakai, selesai sesuai estimasi durasi.
-  controlMode: 'IOT' as 'IOT' | 'MANUAL',
+  controlMode: 'IOT' as 'IOT' | 'MANUAL' | 'ALLIANCE',
   manualStatus: 'ONLINE' as 'ONLINE' | 'MAINTENANCE',
+  // Mode ALLIANCE: mesin Speed Queen yang ditautkan (id mesin Alliance).
+  allianceMachineId: '' as string,
 })
 
 const controlModeItems = [
   { label: 'IoT — otomatis dari perangkat', value: 'IOT' },
   { label: 'Manual — tanpa IoT', value: 'MANUAL' },
+  { label: 'Speed Queen — via Alliance (otomatis)', value: 'ALLIANCE' },
 ]
+
+// ── Alliance Laundry Digital: daftar mesin di akun Alliance untuk ditautkan ──
+const allianceLocations = ref<AllianceRemoteLocation[]>([])
+const allianceEnabled = ref(true)
+const allianceLoading = ref(false)
+const allianceError = ref('')
+const ALLIANCE_STATUS_LABEL: Record<string, string> = {
+  AVAILABLE: 'Tersedia',
+  IN_USE: 'Sedang dipakai',
+  COMPLETE: 'Selesai',
+  READY_TO_START: 'Menunggu tombol Start',
+  PARTIAL_VEND: 'Sedang diisi',
+  OUT_OF_ORDER: 'Out of order',
+  UNAVAILABLE: 'Error',
+  NETWORK_ERROR: 'Terputus',
+  RESERVED: 'Dicadangkan',
+  LUCKY_CYCLE: 'Sedang dipakai',
+  UNKNOWN: 'Tidak diketahui',
+}
+
+async function loadAlliance() {
+  allianceLoading.value = true
+  allianceError.value = ''
+  try {
+    const res = await api.get<{ enabled: boolean; locations: AllianceRemoteLocation[] }>('/iot/alliance/machines')
+    allianceEnabled.value = res.enabled
+    allianceLocations.value = res.locations
+  } catch (e: any) {
+    allianceError.value = e.message
+  } finally {
+    allianceLoading.value = false
+  }
+}
+
+/** Mesin Alliance yang cocok tipe (washer/dryer) & belum ditautkan ke mesin lain. */
+const allianceOptions = computed(() => {
+  const want = form.deviceType === 'DRYER_MACHINE' ? 'DRYER' : 'WASHER'
+  const selfId = editTarget.value?.id
+  return allianceLocations.value.flatMap(loc =>
+    loc.machines
+      .filter(m => m.type === want)
+      .map(m => {
+        const takenBy = m.linkedDevice && m.linkedDevice.id !== selfId ? m.linkedDevice : null
+        const status = loc.gatewayOnline ? (ALLIANCE_STATUS_LABEL[m.status] ?? m.status) : 'gateway offline'
+        return {
+          label: `#${m.machineNumber ?? m.name} · ${m.typeName ?? m.type} · ${loc.name} (${status})${takenBy ? ` — dipakai ${takenBy.name}` : ''}`,
+          value: m.id,
+          disabled: !!takenBy,
+        }
+      }),
+  )
+})
+const selectedAllianceLocation = computed(() =>
+  allianceLocations.value.find(loc => loc.machines.some(m => m.id === form.allianceMachineId)),
+)
+
+watch(
+  () => [showModal.value, form.controlMode] as const,
+  ([open, mode]) => {
+    if (open && mode === 'ALLIANCE' && !allianceLocations.value.length && !allianceLoading.value) loadAlliance()
+  },
+)
 const manualStatusItems = [
   { label: 'Tersedia — bisa dipesan di aplikasi', value: 'ONLINE' },
   { label: 'Maintenance — tidak bisa dipesan', value: 'MAINTENANCE' },
@@ -55,6 +120,8 @@ const serviceOptions = computed(() => {
 function machinePayload() {
   const cap = Number(form.capacityKg)
   const wasManual = editTarget.value?.controlMode === 'MANUAL'
+  const wasAlliance = editTarget.value?.controlMode === 'ALLIANCE'
+  const alliance = form.controlMode === 'ALLIANCE'
   return {
     capacityKg: form.capacityKg === '' || !Number.isFinite(cap) ? null : cap,
     serviceId: !form.serviceId || form.serviceId === NO_SERVICE ? null : form.serviceId,
@@ -63,6 +130,13 @@ function machinePayload() {
     ...(form.controlMode === 'MANUAL'
       ? { status: form.manualStatus }
       : wasManual ? { status: 'OFFLINE' } : {}),
+    // Alliance: tautkan mesin Speed Queen; status diambil otomatis dari Alliance.
+    ...(alliance
+      ? {
+          externalMachineId: form.allianceMachineId || null,
+          externalLocationId: selectedAllianceLocation.value?.id ?? editTarget.value?.externalLocationId ?? null,
+        }
+      : wasAlliance ? { externalMachineId: null, externalLocationId: null } : {}),
   }
 }
 
@@ -126,9 +200,10 @@ const machineSummary = computed(() => {
 
 function machineCondition(device: IotDevice) {
   const manual = device.controlMode === 'MANUAL' ? 'Manual · ' : ''
+  const speedQueen = device.controlMode === 'ALLIANCE' ? 'Speed Queen · ' : ''
   switch (conditionKey(device)) {
     case 'AVAILABLE':
-      return { label: `${manual}${isMachineDevice(device) ? 'Tersedia' : 'Normal'}`, className: 'bg-[#1fa150] text-white' }
+      return { label: `${manual}${speedQueen}${isMachineDevice(device) ? 'Tersedia' : 'Normal'}`, className: 'bg-[#1fa150] text-white' }
     case 'BUSY':
       return { label: device.availability === 'RESERVED' ? 'Dipesan' : 'Sedang dipakai', className: 'bg-[#0360da] text-white' }
     case 'MAINTENANCE':
@@ -186,6 +261,7 @@ function openCreate() {
     serviceId: NO_SERVICE,
     controlMode: 'IOT',
     manualStatus: 'ONLINE',
+    allianceMachineId: '',
   })
   showModal.value = true
 }
@@ -199,13 +275,18 @@ function openEdit(device: IotDevice) {
     name: device.name,
     capacityKg: device.capacityKg != null ? String(device.capacityKg) : '',
     serviceId: device.serviceId || NO_SERVICE,
-    controlMode: device.controlMode === 'MANUAL' ? 'MANUAL' : 'IOT',
+    controlMode: device.controlMode === 'MANUAL' || device.controlMode === 'ALLIANCE' ? device.controlMode : 'IOT',
     manualStatus: device.status === 'MAINTENANCE' ? 'MAINTENANCE' : 'ONLINE',
+    allianceMachineId: device.externalMachineId || '',
   })
   showModal.value = true
 }
 
 async function save() {
+  if (isMachine.value && form.controlMode === 'ALLIANCE' && !form.allianceMachineId) {
+    toast.add({ title: 'Pilih mesin Speed Queen yang ditautkan', color: 'warning' })
+    return
+  }
   try {
     if (editTarget.value) {
       await api.patch(`/iot/devices/${editTarget.value.id}`, {
@@ -357,6 +438,30 @@ onMounted(load)
             >
               <USelect v-model="form.manualStatus" :items="manualStatusItems" class="w-full" />
             </UFormField>
+          </div>
+
+          <div v-if="isMachine && form.controlMode === 'ALLIANCE'" class="space-y-2" data-testid="alliance-link">
+            <UFormField
+              label="Mesin Speed Queen (Alliance)"
+              help="Saat pelanggan scan QR, mesin ini diberi kredit sesuai harganya lewat Alliance — pelanggan tinggal menekan tombol START. Status mesin (dipakai/selesai/offline) otomatis dari Alliance."
+            >
+              <div class="flex gap-2 min-w-0">
+                <USelect
+                  v-model="form.allianceMachineId"
+                  :items="allianceOptions"
+                  :loading="allianceLoading"
+                  placeholder="Pilih mesin dari akun Alliance"
+                  class="flex-1 min-w-0"
+                />
+                <UButton icon="i-heroicons-arrow-path" variant="ghost" class="dc-btn-outline" aria-label="Muat ulang mesin Alliance" :loading="allianceLoading" @click="loadAlliance" />
+              </div>
+            </UFormField>
+            <p v-if="allianceError" class="text-sm text-[#d6280b]">{{ allianceError }}</p>
+            <p v-else-if="!allianceEnabled" class="text-sm text-[#d6280b]">API key Alliance belum diatur di server (ALD_API_KEY).</p>
+            <p v-else-if="!allianceLoading && !allianceOptions.length" class="text-sm text-[#6f809f]">Tidak ada mesin {{ form.deviceType === 'DRYER_MACHINE' ? 'pengering' : 'cuci' }} di akun Alliance.</p>
+            <p v-if="selectedAllianceLocation && !selectedAllianceLocation.gatewayOnline" class="text-sm text-[#e28a05]">
+              Gateway Alliance di lokasi ini sedang offline — mesin tampil Offline di aplikasi sampai gateway tersambung lagi.
+            </p>
           </div>
 
           <UFormField label="Kode Mesin" v-if="!editTarget">

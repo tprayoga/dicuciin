@@ -6,6 +6,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger'
 import { IsString, IsOptional } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { IotService } from './iot.service';
+import { IotAllianceService } from './alliance/iot-alliance.service';
 import { CreateIotDeviceDto, UpdateIotDeviceDto } from './dto/iot.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
@@ -28,7 +29,26 @@ class SendCommandDto {
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('iot')
 export class IotController {
-  constructor(private readonly iotService: IotService) {}
+  constructor(
+    private readonly iotService: IotService,
+    private readonly alliance: IotAllianceService,
+  ) {}
+
+  // ── Alliance Laundry Digital (Speed Queen) ──
+  @Get('alliance/machines')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER, UserRole.ADMIN_OUTLET, UserRole.TECHNICIAN)
+  @ApiOperation({ summary: 'Daftar mesin di akun Alliance + tautannya ke mesin Di.Cuciin' })
+  async allianceMachines() {
+    return this.alliance.listRemoteMachines();
+  }
+
+  @Post('alliance/sync')
+  @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER, UserRole.ADMIN_OUTLET, UserRole.TECHNICIAN)
+  @ApiOperation({ summary: 'Sinkronkan status mesin Alliance sekarang' })
+  async allianceSync() {
+    await this.alliance.pollOnce();
+    return { synced: true };
+  }
 
   @Post('devices')
   @Roles(UserRole.SUPER_ADMIN, UserRole.OWNER, UserRole.ADMIN_OUTLET, UserRole.TECHNICIAN)
