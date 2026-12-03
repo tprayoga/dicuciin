@@ -49,6 +49,7 @@ const reasonLabel: Record<string, string> = {
   PAID_AFTER_CANCEL: 'Dana masuk setelah batal',
   PAID_BOOKING_UNAVAILABLE: 'Slot mesin hilang',
   PAID_NOT_USED: 'Dibayar, tidak dipakai',
+  MACHINE_FAULT: 'Mesin error saat dipakai',
   CUSTOMER_REQUEST: 'Permintaan customer',
 }
 const statusColor: Record<string, string> = {

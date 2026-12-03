@@ -79,4 +79,5 @@ export const ORDER_REFUND_REASONS: ReconciliationReason[] = [
   ReconciliationReason.CUSTOMER_REQUEST,
   ReconciliationReason.PAID_BOOKING_UNAVAILABLE,
   ReconciliationReason.PAID_NOT_USED,
+  ReconciliationReason.MACHINE_FAULT,
 ];
