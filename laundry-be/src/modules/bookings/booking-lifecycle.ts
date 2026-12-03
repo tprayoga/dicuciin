@@ -171,7 +171,8 @@ export async function resolveBookableDevice(
     throw new BadRequestException("Mesin tidak berada di outlet order ini");
   }
   const physical = physicalDeviceStatus(device);
-  if (physical === "OFFLINE" || physical === "MAINTENANCE") {
+  // ERROR = perangkat melapor rusak (mis. Alliance UNAVAILABLE) — di daftar tampil OFFLINE.
+  if (physical === "OFFLINE" || physical === "MAINTENANCE" || physical === "ERROR") {
     throw new ConflictException("Mesin sedang tidak tersedia");
   }
   return device;

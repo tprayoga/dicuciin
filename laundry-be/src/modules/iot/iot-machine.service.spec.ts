@@ -31,7 +31,7 @@ describe('IotMachineService', () => {
   beforeEach(() => {
     prisma = makePrisma();
     mqtt = { publishCommand: jest.fn().mockReturnValue(true) };
-    service = new IotMachineService(prisma, mqtt);
+    service = new IotMachineService(prisma, mqtt, { dispatchStart: jest.fn() } as any);
   });
 
   // ── createStartMachineCommand ──────────────────────────────────────────

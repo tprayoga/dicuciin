@@ -38,6 +38,7 @@ import { B2BPartnerService } from '../../src/modules/partners/b2b-partner.servic
 import { CampaignService } from '../../src/modules/campaigns/campaign.service';
 import { LoyaltyConfigService } from '../../src/modules/loyalty-config/loyalty-config.service';
 import { IotMachineService } from '../../src/modules/iot/iot-machine.service';
+import { IotAllianceService } from '../../src/modules/iot/alliance/iot-alliance.service';
 
 export const ACCESS_SECRET = 'security-test-access';
 export const REFRESH_SECRET = 'security-test-refresh';
@@ -118,6 +119,7 @@ export async function createHarness(): Promise<Harness> {
       { provide: CampaignService, useValue: { qualifyReferralOnFirstTransaction: jest.fn() } },
       { provide: LoyaltyConfigService, useValue: { pointEarnRate: 1000 } },
       { provide: IotMachineService, useValue: { activateMachineForOrder: jest.fn() } },
+      { provide: IotAllianceService, useValue: { listRemoteMachines: jest.fn(), pollOnce: jest.fn() } },
       { provide: APP_GUARD, useClass: JwtAuthGuard },
       { provide: APP_GUARD, useClass: RolesGuard },
     ],

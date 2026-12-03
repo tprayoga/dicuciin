@@ -4,10 +4,12 @@ import {
   Logger,
   NotFoundException,
   OnModuleInit,
+  Optional,
 } from "@nestjs/common";
 import { BookingStatus, OrderStatus, Prisma } from "@prisma/client";
 import { PrismaService } from "../../common/prisma/prisma.service";
 import { IncomingDeviceEvent, IotMqttService } from "./iot-mqtt.service";
+import { ALLIANCE_MODE, IotAllianceService } from "./alliance/iot-alliance.service";
 import { bookingConfig, completeBookingForOrder, isManualDevice } from "../bookings/booking-lifecycle";
 
 /** Lifecycle status command mesin (disimpan di IotCommand.status). */
@@ -79,11 +81,13 @@ export class IotMachineService implements OnModuleInit {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mqtt: IotMqttService,
+    @Optional() private readonly alliance?: IotAllianceService,
   ) {}
 
   onModuleInit() {
-    // Wire ingest event MQTT → handler (hindari circular DI di constructor).
+    // Wire ingest event MQTT & Alliance → handler (hindari circular DI di constructor).
     this.mqtt.eventHandler = (event) => this.handleDeviceEvent(event);
+    if (this.alliance) this.alliance.eventHandler = (event) => this.handleDeviceEvent(event);
   }
 
   /** Resolusi device dari deviceId/deviceCode, atau dari booking order. */
@@ -200,7 +204,10 @@ export class IotMachineService implements OnModuleInit {
       where: { id: command.id, status: IotCommandStatus.PENDING },
       data: { status: IotCommandStatus.PUBLISHED, sentAt: new Date() },
     });
-    if (claimed.count === 1) {
+    if (claimed.count === 1 && command.device.controlMode === ALLIANCE_MODE) {
+      // Mesin Speed Queen: kirim lewat Alliance API (gagal → FAILED + alasan).
+      if (this.alliance) await this.alliance.dispatchStart(command.id);
+    } else if (claimed.count === 1) {
       this.mqtt.publishCommand(command.device.deviceCode, command.command, {
         commandId: command.id,
         ...((command.payload as Record<string, unknown>) ?? {}),
@@ -445,9 +452,12 @@ export class IotMachineService implements OnModuleInit {
         payload: (event.payload ?? {}) as Prisma.InputJsonValue,
       },
     });
+    // Mesin Alliance: status fisik dikelola IotAllianceService (IN_USE/OFFLINE/…),
+    // jangan ditimpa ONLINE oleh event lifecycle.
+    const fromAlliance = (event.payload as Record<string, unknown> | undefined)?.source === "alliance";
     await this.prisma.iotDevice.update({
       where: { id: device.id },
-      data: { status: "ONLINE", lastHeartbeatAt: new Date() },
+      data: fromAlliance ? { lastHeartbeatAt: new Date() } : { status: "ONLINE", lastHeartbeatAt: new Date() },
     });
 
     const targetStatus = mapEventToStatus(event.eventType);

@@ -20,6 +20,11 @@ export class IotService {
     });
     if (existing) throw new ConflictException('Device code already exists');
     await this.assertServiceFitsMachine(createIotDeviceDto.deviceType, createIotDeviceDto.serviceId);
+    await this.assertAllianceLink(null, {
+      controlMode: createIotDeviceDto.controlMode ?? 'IOT',
+      externalMachineId: createIotDeviceDto.externalMachineId ?? null,
+      externalLocationId: createIotDeviceDto.externalLocationId ?? null,
+    });
 
     return this.prisma.iotDevice.create({
       data: createIotDeviceDto,
@@ -31,12 +36,40 @@ export class IotService {
     const device = await this.prisma.iotDevice.findUnique({ where: { id } });
     if (!device) throw new NotFoundException('Device not found');
     await this.assertServiceFitsMachine(device.deviceType, updateIotDeviceDto.serviceId);
+    await this.assertAllianceLink(id, {
+      controlMode: updateIotDeviceDto.controlMode ?? device.controlMode,
+      externalMachineId:
+        updateIotDeviceDto.externalMachineId !== undefined ? updateIotDeviceDto.externalMachineId : device.externalMachineId,
+      externalLocationId:
+        updateIotDeviceDto.externalLocationId !== undefined ? updateIotDeviceDto.externalLocationId : device.externalLocationId,
+    });
 
     return this.prisma.iotDevice.update({
       where: { id },
       data: updateIotDeviceDto,
       include: { outlet: true, kiosk: true, service: { select: { id: true, name: true, machineType: true } } },
     });
+  }
+
+  /**
+   * Mode ALLIANCE wajib bertaut ke satu mesin + lokasi Alliance, dan satu mesin
+   * Alliance hanya boleh ditautkan ke satu mesin Di.Cuciin (cegah START salah mesin).
+   */
+  private async assertAllianceLink(
+    selfId: string | null,
+    next: { controlMode: string; externalMachineId: string | null; externalLocationId: string | null },
+  ) {
+    if (next.controlMode === 'ALLIANCE' && (!next.externalMachineId || !next.externalLocationId)) {
+      throw new BadRequestException('Mode Alliance wajib memilih mesin Alliance yang ditautkan');
+    }
+    if (!next.externalMachineId) return;
+    const taken = await this.prisma.iotDevice.findFirst({
+      where: { externalMachineId: next.externalMachineId, ...(selfId ? { id: { not: selfId } } : {}) },
+      select: { name: true },
+    });
+    if (taken) {
+      throw new ConflictException(`Mesin Alliance ini sudah ditautkan ke "${taken.name}"`);
+    }
   }
 
   /**
